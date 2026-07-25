@@ -34,49 +34,74 @@ public class UrlService {
 
     @Transactional
     public URLResponse createShortUrl(URLRequest request) {
-        String longUrl = request.getLongUrl();
-        LocalDateTime expirationTime = request.getExpirationTime();
+        if (request.getCustomAlias() != null && !request.getCustomAlias().isBlank()) {
+            String alias = request.getCustomAlias();
 
-        // check cache for existing mapping (idempotent behavior)
-        String cachedShortCode = redisTemplate.opsForValue().get(longKey(longUrl));
-        if (cachedShortCode != null) {
-            URL existing = urlRepository.findByShortUrlAndActiveTrue(cachedShortCode)
-                    .orElseThrow(() -> new UrlNotFoundException("Short URL not found for cached code"));
-            if (isExpired(existing)) {
-                deactivate(existing);
-            } else {
-                return toResponse(existing);
+            if (urlRepository.existsByShortUrl(alias)) {
+                throw new AliasAlreadyExistsException("Custom alias already exists: " + alias);
             }
+
+            URL url = URL.builder()
+                    .longUrl(request.getLongUrl())
+                    .shortUrl(request.getCustomAlias())
+                    .expiresAt(request.getExpirationTime())
+                    .active(true)
+                    .build();
+
+            URL saved = urlRepository.save(url);
+            cacheMapping(saved);
+            return toResponse(saved);
         }
 
-        String desiredShortCode = request.getCustomAlias();
-        if (desiredShortCode != null && !desiredShortCode.isBlank()) {
-            if (urlRepository.existsByShortUrl(desiredShortCode)) {
-                throw new AliasAlreadyExistsException("Custom alias already exists: " + desiredShortCode);
-            }
+        URL existing = findExistingUrl(request.getLongUrl());
+        if (existing != null) {
+            return toResponse(existing);
         }
 
         URL url = URL.builder()
-                .longUrl(longUrl)
-                .expiresAt(expirationTime)
+                .longUrl(request.getLongUrl())
+                .expiresAt(request.getExpirationTime())
                 .active(true)
                 .build();
 
-        // first save to generate numeric ID
         URL saved = urlRepository.save(url);
+        saved.setShortUrl(Base62Encoder.encode(saved.getId()));
+        URL finalEntity = urlRepository.save(saved);
+        cacheMapping(finalEntity);
+        return toResponse(finalEntity);
+    }
 
-        String shortCode = desiredShortCode;
-        if (shortCode == null || shortCode.isBlank()) {
-            shortCode = Base62Encoder.encode(saved.getId());
+    private URL findExistingUrl(String longUrl) {
+
+        // 1. Check Redis first
+        String cachedShortCode = redisTemplate.opsForValue().get(longKey(longUrl));
+        if (cachedShortCode != null) {
+
+            URL cached = urlRepository.findByShortUrlAndActiveTrue(cachedShortCode)
+                    .orElseThrow(() -> new UrlNotFoundException("Short URL not found for cached code"));
+
+            if (isExpired(cached)) {
+                deactivate(cached);
+            } else {
+                return cached;
+            }
         }
 
-        saved.setShortUrl(shortCode);
-        System.out.println("UrlService.createShortUrl short Code : " + shortCode);
-        URL finalEntity = urlRepository.save(saved);
+        // 2. Check database
+        Optional<URL> existing = urlRepository.findByLongUrlAndActiveTrue(longUrl);
 
-        cacheMapping(finalEntity);
+        if (existing.isPresent()) {
+            URL url = existing.get();
 
-        return toResponse(finalEntity);
+            if (isExpired(url)) {
+                deactivate(url);
+            } else {
+                cacheMapping(url);
+                return url;
+            }
+        }
+
+        return null;
     }
 
     @Transactional(readOnly = true)
@@ -124,9 +149,7 @@ public class UrlService {
 
     private URLResponse toResponse(URL url) {
         String shortCode = url.getShortUrl();
-        String fullShortUrl = baseUrl.endsWith("/")
-                ? baseUrl + shortCode
-                : baseUrl + "/" + shortCode;
+        String fullShortUrl = baseUrl.endsWith("/") ? baseUrl + shortCode : baseUrl + "/" + shortCode;
 
         return URLResponse.builder()
                 .shortUrl(fullShortUrl)
